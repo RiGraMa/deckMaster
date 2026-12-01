@@ -95,7 +95,8 @@ flowchart LR
 ### What happens when I scrape a commander
 
 1. I submit a name on `/scrape` (web) or run `deckmaster.py --commander "..."` (CLI)
-2. `edhrec.py` fetches `https://edhrec.com/average-decks/{slug}` and parses the `__NEXT_DATA__` JSON
+2. `edhrec.py` fetches `https://json.edhrec.com/pages/average-decks/{slug}.json`
+   (HTML page is `https://edhrec.com/commanders/{slug}/average-deck` but no longer embeds `__NEXT_DATA__`)
 3. `web/routes/commander.py` (web) or `cli/deckmaster.py` (CLI) saves CSVs under `commanders/`
 4. Web redirects to `/deck/<folder>` — `web/routes/collection.py` reads the CSVs and compares against `collection.db`
 
@@ -104,6 +105,7 @@ flowchart LR
 | Symptom | Start here |
 |---------|------------|
 | EDHREC scrape fails / empty decklist | `edhrec.py` |
+| `no such table: cards` after scrape | Put CSV in `data/collection.csv`, re-run migrate / `docker compose up --build` |
 | Scrape form, save, redirect | `web/routes/commander.py` |
 | Deck page, owned vs missing, export | `web/routes/collection.py` |
 | Scryfall images / rate limiting | `web/routes/utils.py` |
@@ -223,40 +225,51 @@ Custom decks from CLI use `(Custom)` suffix instead of `(EDHREC)`.
 
 ### EDHREC scraping — how it works
 
-EDHREC moved to Next.js. Old CSS scraping broke. Shared implementation in **`edhrec.py`**
-(used by both web and CLI):
+Shared implementation in **`edhrec.py`** (web + CLI).
 
-1. URL: `https://edhrec.com/average-decks/{slug}`
-2. Slugify commander name: remove `,` and `'`, spaces → `-`, lowercase
+EDHREC history of breakage:
+1. Old CSS scraping broke when they redesigned
+2. Then `__NEXT_DATA__` JSON in HTML worked
+3. Then they moved to App Router / RSC — HTML pages no longer include `__NEXT_DATA__`
+4. Current fix (Dec 2026): hit their JSON CDN directly
+
+Current flow:
+1. Slugify commander name: remove `,` and `'`, spaces → `-`, lowercase
    - `"K'rrik, Son of Yawgmoth"` → `krrik-son-of-yawgmoth`
-   - `"Namor the Sub-Mariner"` → `namor-the-sub-mariner`
-3. Parse `<script id="__NEXT_DATA__">` JSON blob
-4. Navigate: `props.pageProps.data.deck`
-5. Parse deck into `[{quantity, name}, ...]` — supports **two formats** (EDHREC changed this again in 2026):
+2. Fetch JSON: `https://json.edhrec.com/pages/average-decks/{slug}.json`
+3. Read `data["deck"]` and parse into `[{quantity, name}, ...]`
+4. Return rows + human page URL: `https://edhrec.com/commanders/{slug}/average-deck`
 
-**Legacy format** (list of strings):
+Notes / gotchas:
+- Human page URL is now `/commanders/{slug}/average-deck` (your guess was right)
+- That HTML page no longer has scrapeable `__NEXT_DATA__`
+- `json.edhrec.com/pages/commanders/{slug}/average-deck.json` returns **403**
+- `json.edhrec.com/pages/average-decks/{slug}.json` still works and has the deck
+
+**Deck JSON formats supported by `parse_edhrec_deck()`:**
+
+Legacy format (list of strings):
 ```json
 ["1 Arcane Signet", "1 Counterspell"]
 ```
 
-**Current format** (dict, as of Aug 2026):
+Current format (dict):
 ```json
 {
-  "commander": ["Namor the Sub-Mariner"],
+  "commander": ["Alexios, Deimos of Kosmos"],
+  "commander_v2": [["Alexios, Deimos of Kosmos", 1]],
   "cards": {
     "Artifact": [["Arcane Signet", 1], ["Sol Ring", 1]],
-    "Creature": [["Lord of Atlantis", 1]]
+    "Creature": [["Brash Taunter", 1]]
   }
 }
 ```
 
-If scraping suddenly returns "empty decklist" for a valid commander, EDHREC probably changed
-their JSON shape again — **`edhrec.py` → `parse_edhrec_deck()`** is the only place that needs updating.
+If scraping suddenly fails for a valid commander, start in **`edhrec.py`** —
+EDHREC probably changed path or JSON shape again.
 
 Web glue: `web/routes/commander.py` (save CSVs + redirect)
 CLI glue: `cli/deckmaster.py` (save CSVs + log paths)
-
-After scrape, web redirects to deck view. CLI logs file paths.
 
 ### Custom decklists (CLI only for now)
 
@@ -310,7 +323,12 @@ docker compose up --build
 # 3. Open http://localhost:5000
 ```
 
-`docker-entrypoint.sh` auto-migrates CSV → DB on first run if DB doesn't exist yet.
+`docker-entrypoint.sh` auto-migrates CSV → DB when:
+- `data/collection.csv` exists, AND
+- `data/collection.db` is missing, empty (0 bytes), or has no `cards` table
+
+**Important:** put the ManaBox export at `data/collection.csv` for Docker.
+A CSV only at the repo root is ignored by the container.
 
 Optional CLI inside Docker:
 ```bash
@@ -396,7 +414,7 @@ All code lives in `meta/`. Entry point: `python meta_master.py`
 |------|---------|
 | `Dockerfile` | Python 3.12-slim, installs deps, Gunicorn CMD |
 | `docker-compose.yml` | Single `web` service, port 5000, `./data` volume |
-| `docker-entrypoint.sh` | Auto-migrate on first run, then exec Gunicorn |
+| `docker-entrypoint.sh` | Auto-migrate if DB missing/empty/invalid, then exec Gunicorn |
 | `.dockerignore` | Excludes `data/`, `commanders/`, caches, `__pycache__` |
 | `.gitattributes` | Forces LF line endings on entrypoint (Windows fix) |
 
@@ -461,9 +479,11 @@ Things I know about but haven't fixed:
 4. **`app.py` was duplicated** during reorg — fixed to be wrapper-only.
 5. **Meta Master UI mentions MTGGoldfish** but scraper targets MTGTop8.
 6. **`db_collection.py` wrapper at root** — `meta_analyzer.py` imports `db_collection` which resolves to root wrapper. Works but slightly confusing.
-7. **Scryfall rate limiting** — deck page loads images sequentially with 110ms delay client-side + 100ms server-side. Slow for 100-card decks but avoids 429s.
+7. **Scryfall rate limiting** — deck page loads images one-by-one (~200ms client delay) plus a shared server-side throttle (~150ms). Slow for 100-card decks but avoids 429s. Retries on 429 using `Retry-After`.
 8. **No tests** — `test.py` exists but isn't a real test suite.
 9. **Two parallel data locations** — `data/` for Docker, repo root for local. Pick one workflow and stick to it.
+10. **`Scrape failed: no such table: cards`** — usually means Docker has an empty/missing `data/collection.db`. Fix: copy ManaBox export to `data/collection.csv`, then `docker compose up --build` (entrypoint migrates) or run `docker compose run --rm web python migrate_csv_to_db.py --yes`.
+11. **Root wrappers can get duplicated** during edits — keep `app.py` / `migrate_csv_to_db.py` as thin wrappers only, or `--yes` / gunicorn imports break.
 
 ---
 
@@ -504,12 +524,15 @@ docker compose run --rm web python migrate_csv_to_db.py --yes
 - Built Flask web app with card images via Scryfall API
 - EDHREC broke (CSS scraping) → switched to `__NEXT_DATA__` JSON parsing
 - EDHREC changed deck JSON from list-of-strings to dict format → extracted shared parser into `edhrec.py`
+- EDHREC dropped `__NEXT_DATA__` from HTML (App Router) → switched scrape source to `json.edhrec.com/pages/average-decks/{slug}.json`
 - Added Meta Master for constructed formats (Pauper etc.) — MTGGoldfish blocked us
 - Rewrote meta scraper for MTGTop8 — still not really working, parked it
 - Added Docker setup so fresh clones are easy to run
 - Reorganized repo into `web/`, `cli/`, `meta/`, `collection_tools/` with root wrappers
 - Fixed web scrape to output 3 CSV files again (full, owned, not owned)
 - Added copy/download decklist buttons on deck page (Moxfield/Manabox/Cardmarket format)
+- Hardened Scryfall image loading against 429s (shared rate file + retries)
+- Fixed Docker collection bootstrap: empty `collection.db`, CSV must live in `data/`, migration `--yes` wrapper, graceful `get_collection()` when DB is missing
 
 ---
 

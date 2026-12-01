@@ -96,9 +96,8 @@ def process_custom_decklist(decklist_path):
 
 def scrape_and_process_commander(commander_name):
     """
-    Scrapes EDHREC data for a commander using JSON parsing.
-
-    EDHREC stores data in __NEXT_DATA__ JSON (list or dict deck format).
+    Scrapes EDHREC data for a commander using the shared edhrec.py helper
+    (json.edhrec.com average-decks JSON, not HTML __NEXT_DATA__).
     """
     formatted_name = slugify_commander_name(commander_name)
 

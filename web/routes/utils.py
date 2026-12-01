@@ -76,15 +76,27 @@ def _wait_for_scryfall_slot():
 
 # ── Database ──────────────────────────────────────────────────────────────────
 def get_collection():
-    """Return a dict of {card_name_lower: scryfall_id} from collection.db."""
+    """
+    Return a dict of {card_name_lower: scryfall_id} from collection.db.
+
+    Returns {} if the DB is missing, empty, or doesn't have a cards table yet
+    so scrape/deck views still work before migration.
+    """
     db_path = current_app.config["COLLECTION_DB"]
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    cur.execute("SELECT name, scryfall_id FROM cards")
-    rows = cur.fetchall()
-    conn.close()
-    return {row["name"].lower(): row["scryfall_id"] for row in rows}
+    if not db_path or not os.path.isfile(db_path) or os.path.getsize(db_path) == 0:
+        return {}
+
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT name, scryfall_id FROM cards")
+        rows = cur.fetchall()
+        conn.close()
+        return {row["name"].lower(): row["scryfall_id"] for row in rows}
+    except sqlite3.Error as e:
+        print(f"Collection DB unavailable ({db_path}): {e}")
+        return {}
 
 
 def fetch_scryfall_image(scryfall_id=None, name=None):

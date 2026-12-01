@@ -5,7 +5,6 @@ import re
 import urllib.parse
 
 import requests
-from bs4 import BeautifulSoup
 
 
 def slugify_commander_name(name: str) -> str:
@@ -37,10 +36,23 @@ def parse_edhrec_deck(deck_data):
             if card_name:
                 rows.append({"quantity": qty, "name": card_name})
     elif isinstance(deck_data, dict):
-        for cmd in deck_data.get("commander") or []:
-            name = str(cmd).strip()
-            if name:
-                rows.append({"quantity": 1, "name": name})
+        # Prefer commander_v2 when present: [["Name", qty], ...]
+        commander_v2 = deck_data.get("commander_v2")
+        if isinstance(commander_v2, list) and commander_v2:
+            for entry in commander_v2:
+                if isinstance(entry, (list, tuple)) and len(entry) >= 1:
+                    name = str(entry[0]).strip()
+                    try:
+                        qty = int(entry[1]) if len(entry) > 1 else 1
+                    except (TypeError, ValueError):
+                        qty = 1
+                    if name:
+                        rows.append({"quantity": qty, "name": name})
+        else:
+            for cmd in deck_data.get("commander") or []:
+                name = str(cmd).strip()
+                if name:
+                    rows.append({"quantity": 1, "name": name})
 
         cards = deck_data.get("cards") or {}
         if isinstance(cards, dict):
@@ -65,29 +77,45 @@ def scrape_edhrec_average_deck(commander_name: str, *, timeout=20, user_agent="D
     """
     Return (rows, url) where rows is list of dicts: [{quantity:int, name:str}, ...]
     Raises ValueError on expected scrape failures.
+
+    EDHREC's HTML pages no longer embed __NEXT_DATA__ (App Router / RSC).
+    The stable machine-readable source is still:
+      https://json.edhrec.com/pages/average-decks/{slug}.json
+
+    Human page (for reference) is now:
+      https://edhrec.com/commanders/{slug}/average-deck
     """
     slug = slugify_commander_name(commander_name)
     if not slug:
         raise ValueError("Commander name cannot be empty.")
 
     encoded = urllib.parse.quote(slug)
-    url = f"https://edhrec.com/average-decks/{encoded}"
+    # Human-facing page (HTML no longer has __NEXT_DATA__)
+    page_url = f"https://edhrec.com/commanders/{encoded}/average-deck"
+    # Machine-readable JSON still uses the old average-decks path
+    json_url = f"https://json.edhrec.com/pages/average-decks/{encoded}.json"
 
-    resp = requests.get(url, timeout=timeout, headers={"User-Agent": user_agent})
-    resp.raise_for_status()
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    next_data = soup.find("script", {"id": "__NEXT_DATA__", "type": "application/json"})
-    if not next_data or not next_data.string:
-        raise ValueError("Could not find EDHREC deck data on the page.")
+    headers = {
+        "User-Agent": user_agent,
+        "Accept": "application/json",
+    }
 
     try:
-        data = json.loads(next_data.string)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"Could not parse EDHREC data ({e}).")
+        resp = requests.get(json_url, timeout=timeout, headers=headers)
+    except requests.RequestException as e:
+        raise ValueError(f"Could not reach EDHREC JSON API ({e}).") from e
 
-    page_data = data.get("props", {}).get("pageProps", {}).get("data", {})
-    deck_data = page_data.get("deck")
+    if resp.status_code == 404:
+        raise ValueError("Commander not found on EDHREC (check the name/spelling).")
+    if resp.status_code != 200:
+        raise ValueError(f"EDHREC JSON API returned HTTP {resp.status_code}.")
+
+    try:
+        data = resp.json()
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Could not parse EDHREC JSON ({e}).") from e
+
+    deck_data = data.get("deck")
     if not deck_data:
         raise ValueError("Decklist not found in EDHREC data (commander may be invalid).")
 
@@ -95,4 +123,4 @@ def scrape_edhrec_average_deck(commander_name: str, *, timeout=20, user_agent="D
     if not rows:
         raise ValueError("EDHREC returned an empty decklist.")
 
-    return rows, url
+    return rows, page_url
